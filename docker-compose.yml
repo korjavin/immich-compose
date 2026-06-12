@@ -1,0 +1,129 @@
+# Immich — private photo/video frontend, fronted by oauth2-proxy + Traefik.
+#
+# Architecture (see README.md for the full picture):
+#   immich-server ── Traefik ──> 3 routers on the same host:
+#       /api*   -> NO forward-auth  (mobile app + SPA + share API + OIDC mobile redirect)
+#       /share* -> NO forward-auth  (public share links)
+#       /*      -> forward-auth     (web UI, guarded by your oauth2-proxy)
+#   Your cloud videos (rclone mount, managed by YOU on the host) are bind-mounted
+#   read-only into immich-server and registered as an Immich "External Library".
+#   ML model cache lives on your external disk via MODEL_CACHE_LOCATION.
+#
+# Service names (immich-server, immich-machine-learning, redis, database) match
+# upstream so Immich's default hostnames resolve — do NOT rename them.
+
+name: immich
+
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
+    container_name: ${IMMICH_CONTAINER_NAME:-immich_server}
+    restart: unless-stopped
+    depends_on:
+      - redis
+      - database
+    networks:
+      - internal
+      - traefik_default
+    volumes:
+      # Immich-managed library: uploads, generated thumbnails (incl. for external
+      # items), transcoded video, profiles. Keep on fast LOCAL storage.
+      - ${UPLOAD_LOCATION:-./library}:/data
+      # Read-only external library: your rclone-mounted cloud videos.
+      # Create EXTERNAL_MEDIA_LOCATION on the host BEFORE deploying (an empty dir
+      # is fine — it fills in once rclone mounts). In Immich, add an External
+      # Library with import path "/mnt/media". rslave propagation lets the
+      # container pick up (re)mounts rclone performs on the host afterwards.
+      # If your host path isn't a mountpoint and this errors, drop the long form
+      # and use the simple line:  - ${EXTERNAL_MEDIA_LOCATION}:/mnt/media:ro
+      - type: bind
+        source: ${EXTERNAL_MEDIA_LOCATION:-/mnt/clouddrive}
+        target: /mnt/media
+        read_only: true
+        bind:
+          propagation: rslave
+      - /etc/localtime:/etc/localtime:ro
+    # Runtime env mapped from your Portainer stack variables (no .env file on the
+    # host). OIDC is NOT here — Immich configures it in the admin UI (stored in the
+    # Postgres volume); see README "OIDC".
+    environment:
+      DB_HOSTNAME: database
+      DB_USERNAME: ${DB_USERNAME:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}
+      REDIS_HOSTNAME: redis
+      TZ: ${TZ:-Etc/UTC}
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK_NAME:-traefik_default}"
+
+      # --- Shared service: all three routers below target this ---
+      - "traefik.http.services.immich.loadbalancer.server.port=2283"
+
+      # --- Public router: API + websocket + mobile server-discovery (no auth) ---
+      # /api          -> SPA, mobile app, share API, OIDC callbacks, websocket
+      # /.well-known  -> the mobile app fetches /.well-known/immich BEFORE login to
+      #                  discover the API endpoint; blocking it breaks mobile sign-in.
+      - "traefik.http.routers.immich-api.rule=Host(`${IMMICH_HOST}`) && (PathPrefix(`/api`) || PathPrefix(`/.well-known`))"
+      - "traefik.http.routers.immich-api.entrypoints=websecure"
+      - "traefik.http.routers.immich-api.tls.certresolver=${TRAEFIK_CERTRESOLVER:-myresolver}"
+      - "traefik.http.routers.immich-api.service=immich"
+      - "traefik.http.routers.immich-api.priority=100"
+
+      # --- Public router: public share links ---
+      - "traefik.http.routers.immich-share.rule=Host(`${IMMICH_HOST}`) && PathPrefix(`/share`)"
+      - "traefik.http.routers.immich-share.entrypoints=websecure"
+      - "traefik.http.routers.immich-share.tls.certresolver=${TRAEFIK_CERTRESOLVER:-myresolver}"
+      - "traefik.http.routers.immich-share.service=immich"
+      - "traefik.http.routers.immich-share.priority=90"
+
+      # --- Web UI router: everything else, PROTECTED by oauth2-proxy ---
+      - "traefik.http.routers.immich-web.rule=Host(`${IMMICH_HOST}`)"
+      - "traefik.http.routers.immich-web.entrypoints=websecure"
+      - "traefik.http.routers.immich-web.tls.certresolver=${TRAEFIK_CERTRESOLVER:-myresolver}"
+      - "traefik.http.routers.immich-web.service=immich"
+      - "traefik.http.routers.immich-web.priority=10"
+      - "traefik.http.routers.immich-web.middlewares=auth-errors@docker,forward-auth@docker"
+
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}
+    container_name: ${ML_CONTAINER_NAME:-immich_machine_learning}
+    restart: unless-stopped
+    networks:
+      - internal
+    volumes:
+      # Model cache on your external disk — set MODEL_CACHE_LOCATION in Portainer.
+      - ${MODEL_CACHE_LOCATION:-./model-cache}:/cache
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+
+  redis:
+    image: ${REDIS_IMAGE:-docker.io/valkey/valkey:9@sha256:4963247afc4cd33c7d3b2d2816b9f7f8eeebab148d29056c2ca4d7cbc966f2d9}
+    container_name: ${REDIS_CONTAINER_NAME:-immich_redis}
+    restart: unless-stopped
+    networks:
+      - internal
+    healthcheck:
+      test: redis-cli ping || exit 1
+
+  database:
+    image: ${POSTGRES_IMAGE:-ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23}
+    container_name: ${DB_CONTAINER_NAME:-immich_postgres}
+    restart: unless-stopped
+    networks:
+      - internal
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: ${DB_USERNAME:-postgres}
+      POSTGRES_DB: ${DB_DATABASE_NAME:-immich}
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    volumes:
+      - ${DB_DATA_LOCATION:-./postgres}:/var/lib/postgresql/data
+    shm_size: 128mb
+
+networks:
+  internal:
+    name: ${INTERNAL_NETWORK_NAME:-immich_internal}
+  traefik_default:
+    external: true
+    name: ${TRAEFIK_NETWORK_NAME:-traefik_default}
